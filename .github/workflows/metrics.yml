@@ -1,0 +1,73 @@
+name: Refresh profile metrics
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: profile-metrics
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'KOSFin/KOSFin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Count published releases and package downloads
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import base64
+          import json
+          import os
+          import subprocess
+
+          projects = {
+              "MooDuSh": (".zip",),
+              "Termif": (".zip", ".exe", ".msi", ".dmg", ".appimage", ".deb", ".app.tar.gz"),
+              "nagient": (".whl", ".tar.gz"),
+          }
+          releases = downloads = 0
+          for project, packages in projects.items():
+              url = f"repos/KOSFin/{project}/releases?per_page=100"
+              pages = json.loads(subprocess.check_output(["gh", "api", url, "--paginate", "--slurp"]))
+              published = [
+                  r for page in pages for r in page
+                  if r["published_at"] and not r["draft"] and not r["prerelease"]
+              ]
+              if not published:
+                  raise SystemExit(f"No published releases for {project}. Keeping the previous metrics.")
+              releases += len(published)
+              downloads += sum(
+                  asset["download_count"] for release in published for asset in release["assets"]
+                  if asset["state"] == "uploaded" and asset["name"].lower().endswith(packages)
+              )
+
+          line = f"**{releases:,}** releases · **{downloads:,}** downloads"
+          print(line)
+          path = f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/README.md"
+          file = json.loads(subprocess.check_output(["gh", "api", path + "?ref=main"]))
+          readme = base64.b64decode(file["content"]).decode("utf-8")
+          start, end = "<!-- metrics:start -->", "<!-- metrics:end -->"
+          if readme.count(start) != 1 or readme.count(end) != 1 or readme.index(start) > readme.index(end):
+              raise SystemExit("Expected one metrics block. Keeping the README unchanged.")
+          before, block = readme.split(start)
+          current, after = block.split(end)
+          if current.strip() == line:
+              print("Already up to date.")
+          else:
+              updated = f"{before}{start}\n{line}\n{end}{after}"
+              payload = {
+                  "message": "Refresh profile release and download counts",
+                  "branch": "main",
+                  "sha": file["sha"],
+                  "content": base64.b64encode(updated.encode("utf-8")).decode("ascii"),
+              }
+              subprocess.run(["gh", "api", "-X", "PUT", path, "--input", "-", "--silent"],
+                             input=json.dumps(payload).encode("utf-8"), check=True)
